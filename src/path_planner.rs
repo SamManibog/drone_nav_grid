@@ -1449,8 +1449,6 @@ impl PathPlanningProblem {
         /// the generated path is cut down to this multiple of max cost before the efficiency
         /// based shrinking, so that shrinking has extra nodes to choose between
         const TRUNCATION_COST_FACTOR: f32 = 1.2;
-        /// keeps the selection ratio finite for free clusters
-        const MIN_STEP_COST: f32 = 1e-6;
 
         let empty = || SolutionInfo {
             path: Vec::new(),
@@ -1529,13 +1527,12 @@ impl PathPlanningProblem {
                     }
                 };
 
-                // clusters are ranked by the cost of travelling to them only. the cost of the
                 // cluster itself is still counted in the estimate used to stop selecting
                 let travel_cost = dist * self.distance_multiplier;
                 let step_cost = cluster_costs[c] + travel_cost;
                 let value = cluster_values[c] + 1.0;
                 let total_mult = cluster_totals[c] + 1.0;
-                let ratio = total_mult * value * value / travel_cost.max(MIN_STEP_COST);
+                let ratio = total_mult * value * value;
 
                 if best.map_or(true, |b| ratio > b.0) {
                     best = Some((ratio, c, exit, entry, step_cost));
@@ -1624,6 +1621,220 @@ impl PathPlanningProblem {
             }
         } else {
             self.greedy_insertion_path_expand(&mut soln);
+            self.update_score_and_cost(&mut soln);
+        }
+
+        soln
+    }
+
+    /// greedy solution with a multi-pass strategy
+    ///
+    /// the general strategy is as follows
+    ///  - collect nodes into high-scoring clusters (see `detect_score_clusters`)
+    ///    - determine the top scoring node not yet in a cluster
+    ///    - if adjacent (8-connected) to a cluster, add it to that cluster (joining all the
+    ///      clusters it is adjacent to into one), otherwise it starts a cluster of its own
+    ///    - repeat until max(1, node_count * TOP_NODE_FRACTION) nodes have been added to a
+    ///      cluster, or no remaining node has a positive score
+    ///  - determine path between clusters
+    ///    - for each cluster, determine
+    ///      - total score
+    ///      - average score per node
+    ///      - expected cost: the node cost is exact, and the edge cost is lower bounded by
+    ///        distance_multiplier * (cluster node count - 1), as the nodes are adjacent
+    ///        (the edge entering the cluster is accounted for when choosing the cluster)
+    ///    - greedily select the next cluster with the highest average score per node
+    ///      - distance is ignored when ranking; ties in average score are broken in favour
+    ///        of the cluster that is cheaper to travel to (for the first cluster, the
+    ///        distance is from the start position)
+    ///      - selection stops once the estimated cost (which includes the travel cost and
+    ///        each selected cluster's own lower-bound cost) exceeds the truncation limit, as
+    ///        anything selected afterwards would be truncated away anyway
+    ///  - for each cluster, determine the path through the nodes in the cluster (entry and
+    ///    exit nodes are determined by the incoming/outgoing cluster links)
+    ///    - join nodes by nearest neighbour
+    ///    - run two-opt on that path (with the entry and, if there is one, the exit node fixed)
+    ///  - if generated path exceeds max_cost * TRUNCATION_COST_FACTOR (this leaves some room
+    ///    for the more "efficient" optimizations below)
+    ///    - remove nodes from end of the path until generated path.cost <= that limit
+    ///  - (after previous if statement) if path cost exceeds max_cost,
+    ///    - run greedy_efficiency_path_shrink
+    ///  - else
+    ///    - the generated path can be extended, so greedily insert the node and edge to insert
+    ///      on that maximize `node_score^2 / additional_cost`
+    ///
+    /// cluster selection is O(T^2) in the number of clustered nodes T in the worst case,
+    /// and gap filling is O(n * path_len) per inserted node
+    pub fn super_greedy_cluster_truncating_soln(&self) -> SolutionInfo {
+        /// the ratio of nodes (to total node count) that are added to clusters
+        const TOP_NODE_FRACTION: f32 = 0.01;
+        /// the generated path is cut down to this multiple of max cost before the efficiency
+        /// based shrinking, so that shrinking has extra nodes to choose between
+        const TRUNCATION_COST_FACTOR: f32 = 1.2;
+
+        let empty = || SolutionInfo {
+            path: Vec::new(),
+            score: 0.0,
+            cost: 0.0,
+        };
+
+        if self.scores.node_count() == 0 || self.max_cost <= 0.0 {
+            return empty();
+        }
+
+        let clusters = self.detect_score_clusters(TOP_NODE_FRACTION);
+        if clusters.is_empty() {
+            return empty();
+        }
+        let k = clusters.len();
+
+        // average score per node and expected (lower bound) cost of each cluster
+        let (cluster_averages, cluster_costs) = {
+            let mut cluster_averages = Vec::with_capacity(clusters.len());
+            let mut cluster_costs = Vec::with_capacity(clusters.len());
+
+            for members in &clusters {
+                let count = members.len() as f32;
+                let total_score: f32 = members
+                    .iter()
+                    .map(|&n| self.scores.get_score_by_index(n))
+                    .sum();
+
+                cluster_averages.push(total_score / count);
+
+                cluster_costs.push(
+                    self.node_cost * count + self.distance_multiplier * (count - 1.0),
+                );
+            }
+
+            (cluster_averages, cluster_costs)
+        };
+
+        // greedily choose the order of the clusters
+        // for the i-th chosen cluster: `entries[i]` is the node it is entered at, and `exits[i]`
+        // is the node it is left from (None for the last chosen cluster)
+        let truncation_limit = self.max_cost * TRUNCATION_COST_FACTOR;
+        let mut visited = vec![false; k];
+        let mut order: Vec<usize> = Vec::new();
+        let mut entries: Vec<usize> = Vec::new();
+        let mut exits: Vec<Option<usize>> = Vec::new();
+        let mut estimated_cost = 0.0;
+
+        while order.len() < k {
+            // (average score, travel cost, cluster, exit node of current, entry node of
+            // cluster, step cost)
+            let mut best: Option<(f32, f32, usize, usize, usize, f32)> = None;
+
+            for c in 0..k {
+                if visited[c] {
+                    continue;
+                }
+
+                let (dist, exit, entry) = match order.last() {
+                    Some(&current) => self.closest_node_pair(&clusters[current], &clusters[c]),
+                    None => {
+                        let (dist, entry) =
+                            self.closest_node_to_position(self.start_position, &clusters[c]);
+                        (dist, usize::MAX, entry)
+                    }
+                };
+
+                let travel_cost = dist * self.distance_multiplier;
+                let step_cost = cluster_costs[c] + travel_cost;
+                let average = cluster_averages[c];
+                let score = (average + 1.0) * (average + 1.0) / travel_cost;
+
+                // highest average score wins; equal averages prefer the cheaper trip
+                let better = best.map_or(true, |b| {
+                    score > b.0 || (score == b.0 && travel_cost < b.1)
+                });
+                if better {
+                    best = Some((score, travel_cost, c, exit, entry, step_cost));
+                }
+            }
+
+            // there is always an unvisited cluster inside this loop
+            let (_, _, c, exit, entry, step_cost) = best.unwrap();
+
+            if let Some(last_exit) = exits.last_mut() {
+                *last_exit = Some(exit);
+            }
+            visited[c] = true;
+            order.push(c);
+            entries.push(entry);
+            exits.push(None);
+
+            estimated_cost += step_cost;
+            if estimated_cost > truncation_limit {
+                break;
+            }
+        }
+
+        // order the nodes inside each cluster, entering and leaving at the cluster links
+        let mut path = Vec::new();
+        for (i, &c) in order.iter().enumerate() {
+            let members = &clusters[c];
+            let entry = entries[i];
+
+            let exit = exits[i].map(|exit_candidate| {
+                if exit_candidate != entry || members.len() == 1 {
+                    exit_candidate
+                } else {
+                    // entering and leaving at the same node would skip the cluster's interior,
+                    // so leave from the other member closest to the next cluster's entry
+                    let next_entry_pos = self.scores.node_pos(entries[i + 1]);
+                    members
+                        .iter()
+                        .copied()
+                        .filter(|&m| m != entry)
+                        .min_by(|&a, &b| {
+                            grid_dist(self.scores.node_pos(a), next_entry_pos)
+                                .total_cmp(&grid_dist(self.scores.node_pos(b), next_entry_pos))
+                        })
+                        .unwrap()
+                }
+            });
+
+            path.extend(self.cluster_node_order(members, entry, exit));
+        }
+
+        let mut soln = SolutionInfo {
+            path,
+            score: 0.0,
+            cost: 0.0,
+        };
+        self.update_score_and_cost(&mut soln);
+
+        // truncate from the end of the path until the cost is within the truncation limit
+        if soln.cost > truncation_limit {
+            let mut cost = 0.0;
+            let mut prev_pos = self.start_position;
+            let mut keep = 0;
+
+            for &node in &soln.path {
+                let pos = self.scores.node_pos(node);
+                let next_cost =
+                    cost + self.node_cost + grid_dist(prev_pos, pos) * self.distance_multiplier;
+                if next_cost > truncation_limit {
+                    break;
+                }
+                cost = next_cost;
+                prev_pos = pos;
+                keep += 1;
+            }
+
+            soln.path.truncate(keep);
+            self.update_score_and_cost(&mut soln);
+        }
+
+        if soln.cost > self.max_cost {
+            // shrink until valid (recomputing to remove drift)
+            while soln.cost > self.max_cost && !soln.path.is_empty() {
+                self.greedy_efficiency_path_shrink(&mut soln);
+                self.update_score_and_cost(&mut soln);
+            }
+        } else {
+            self.greedy_score_distance_ratio_path_expand(&mut soln);
             self.update_score_and_cost(&mut soln);
         }
 

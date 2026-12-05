@@ -344,16 +344,12 @@ pub mod drone_nav_grid {
         /// solves the path planning problem, returning the positions of cells
         /// uses the "shrinking" strategy: a long path is shortened to fit within budget
         pub fn solve_shrinking(&self) -> Vec<Vec<isize>> {
-            //self.py_emit_soln(self.inner.greedy_clustering_soln().path)
-            //self.py_emit_soln(self.inner.greedy_cluster_truncating_soln().path)
-            self.py_emit_soln(self.inner.greedy_cluster_inserting_solution().path)
+            self.py_emit_soln(self.inner.super_greedy_cluster_truncating_soln().path)
         }
 
         /// solves the path planning problem, returning the positions of cells
         /// uses the "expanding" strategy: a short path is expanded to maximize score
         pub fn solve_expanding(&self) -> Vec<Vec<isize>> {
-            //self.py_emit_soln(self.inner.greedy_clustering_soln().path)
-            //self.py_emit_soln(self.inner.greedy_cluster_truncating_soln().path)
             self.py_emit_soln(self.inner.greedy_cluster_inserting_solution().path)
         }
 
